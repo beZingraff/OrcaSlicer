@@ -310,7 +310,11 @@ void detect_bridge_directions(
 Surfaces merge_bridges(
     std::vector<Bridge>& bridges,
     const std::vector<Algorithm::RegionExpansionEx>& bridge_expansions,
-    const float closing_radius
+    const float closing_radius,
+    // Adaptive bridge direction. When set (scaled bridging line spacing), the merged bridges
+    // are split into pieces with locally optimal bridging directions resting on anchor_areas.
+    const Polygons& anchor_areas = {},
+    const std::optional<coord_t> adaptive_spacing = std::nullopt
 ) {
     for (auto it = bridge_expansions.begin(); it != bridge_expansions.end(); ) {
         bridges[it->src_id].bridge_expansion_begin = it;
@@ -344,7 +348,17 @@ Surfaces merge_bridges(
             // without safety offset, artifacts are generated (GH #2494)
             // union_safety_offset_ex(acc)
             for (ExPolygon &ex : final)
-                result.emplace_back(templ, std::move(ex));
+                if (adaptive_spacing) {
+                    // ORCA: Adaptive bridge direction - detect a locally optimal direction per sub-region
+                    // instead of stamping the group head's angle onto the whole merged region.
+                    AdaptiveBridgeSplitParams params;
+                    params.spacing = *adaptive_spacing;
+                    for (std::pair<ExPolygon, double> &piece : split_bridge_for_directions(ex, anchor_areas, params)) {
+                        Surface &surface = result.emplace_back(templ, std::move(piece.first));
+                        surface.bridge_angle = piece.second;
+                    }
+                } else
+                    result.emplace_back(templ, std::move(ex));
         }
     }
     return result;
@@ -398,7 +412,9 @@ ExpansionResult expand_expolygons(
 Surfaces expand_bridges_detect_orientations(
     Surfaces &surfaces,
     std::vector<ExpansionZone>& expansion_zones,
-    const float closing_radius
+    const float closing_radius,
+    // ORCA: Adaptive bridge direction. Engaged when set to the scaled bridging line spacing.
+    const std::optional<coord_t> adaptive_spacing = std::nullopt
 )
 {
     using namespace Slic3r::Algorithm;
@@ -427,7 +443,14 @@ Surfaces expand_bridges_detect_orientations(
     std::sort(expansion_result.expansions.begin(), expansion_result.expansions.end(), [](auto &l, auto &r) {
         return l.src_id < r.src_id || (l.src_id == r.src_id && l.boundary_id < r.boundary_id);
     });
-    Surfaces out{merge_bridges(bridges, expansion_result.expansions, closing_radius)};
+    // ORCA: Adaptive bridge direction - the merged bridges may rest on any of the expansion zones.
+    // The zones are trimmed by the expanded bridges only after merge_bridges() returns, so they
+    // are the same anchoring detect_bridge_directions() saw.
+    Polygons anchor_areas;
+    if (adaptive_spacing)
+        for (const ExpansionZone &expansion_zone : expansion_zones)
+            append(anchor_areas, to_polygons(expansion_zone.expolygons));
+    Surfaces out{merge_bridges(bridges, expansion_result.expansions, closing_radius, anchor_areas, adaptive_spacing)};
 
     // Clip by the expanded bridges.
     for (ExpansionZone& expansion_zone : expansion_zones)
@@ -546,9 +569,15 @@ void LayerRegion::process_external_surfaces(const Layer *lower_layer, const Poly
             align_offset_rad = std::atan2((double)m(1, 0), (double)m(0, 0));
         }
 
+        // ORCA: Adaptive bridge direction - split complex bridges into pieces with locally optimal
+        // directions. Only applies to the auto-detection path below; a fixed custom angle wins.
+        std::optional<coord_t> adaptive_spacing;
+        if (region_config.adaptive_bridge_direction.value)
+            adaptive_spacing = this->bridging_flow(frSolidInfill, this->layer()->object()->config().thick_bridges).scaled_spacing();
+
         bridges.surfaces = (custom_angle_deg > 0.0 && !relative_angle) ?
             expand_merge_surfaces(this->fill_surfaces.surfaces, stBottomBridge, expansion_zones, closing_radius, custom_angle_rad + align_offset_rad) :
-            expand_bridges_detect_orientations(this->fill_surfaces.surfaces, expansion_zones, closing_radius);
+            expand_bridges_detect_orientations(this->fill_surfaces.surfaces, expansion_zones, closing_radius, adaptive_spacing);
         if (custom_angle_deg > 0.0 && relative_angle) {
             for (Surface &bridge_surface : bridges.surfaces) {
                 if (bridge_surface.bridge_angle >= 0)

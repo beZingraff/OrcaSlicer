@@ -718,6 +718,9 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
         "solid_infill_direction", "solid_infill_rotate_template", "internal_solid_infill_pattern", "internal_solid_filament_id", "top_surface_filament_id", "bottom_surface_filament_id",
         })
         toggle_field(el, have_infill || has_solid_infill);
+    // ORCA: Adaptive bridge direction only applies when the external bridge direction is auto detected.
+    toggle_field("adaptive_bridge_direction", (have_infill || has_solid_infill) &&
+        (config->opt_float("bridge_angle") == 0. || config->opt_bool("relative_bridge_angle")));
     for (auto el : { "sparse_infill_speed", "bridge_speed", "internal_bridge_speed"})
         toggle_field(el, have_infill || has_solid_infill, variant_index);
 

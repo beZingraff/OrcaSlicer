@@ -126,6 +126,45 @@ inline std::tuple<Vec2d, double> detect_bridging_direction(const Polygons &to_co
     return detect_bridging_direction(floating_edges, overhang_area);
 }
 
+// Adaptive bridge direction.
+// Parameters of the recursive splitting of a bridge region into pieces with locally optimal bridging directions.
+struct AdaptiveBridgeSplitParams
+{
+    // Scaled spacing of the bridging lines. Used as the sampling step of the quality metric
+    // and as the size floor of the split pieces.
+    coord_t spacing           { coord_t(scale_(0.4)) };
+    // Pieces whose worst unsupported span is not longer than this are good enough and are not split further.
+    double  accept_span           { scale_(5.) };
+    // A split is only kept if the worst unsupported span of the resulting pieces is at most
+    // this fraction of the unsplit region's worst span, otherwise the region is emitted unsplit.
+    // Loose enough to keep subdividing a ring into sectors (each halving of a sector gains only
+    // 10-25%), while shapes a split cannot improve (a plain rectangle) never pass any ratio < 1.
+    double  improvement_ratio     { 0.9 };
+    // A bridging direction is deemed unprintable if lines not landing on an anchor make up more
+    // than this fraction of the total bridged length of a piece.
+    double  dead_end_max_fraction { 0.35 };
+    // Maximum recursion depth of the binary splits.
+    int     max_depth             { 4 };
+
+    double  min_piece_area() const { return sqr(4. * double(spacing)); }
+};
+
+// Worst span of the bridging lines laid over the region at the given angle, measured over air only
+// (parts over anchors_area do not count). Line ends not landing on an anchor are penalized by
+// counting the span once more per floating end. Exposed mainly for tests.
+double bridge_unsupported_span(const ExPolygon &region, const Polygons &anchors_area, double angle, coord_t spacing);
+
+// Split a bridge region into pieces so that each piece can be bridged in its own, locally optimal
+// direction (e.g. a radial fan over a ring, lines perpendicular to the local spine of a curved strip).
+// bridge:       the complete bridge region (overhang merged with its anchor expansions).
+// anchors_area: same layer areas the bridging lines may rest on.
+// Returns at least one piece; the union of the pieces covers the whole bridge region. Piece angles
+// follow the Surface::bridge_angle convention of LayerRegion: M_PI + atan2(dir.y(), dir.x()).
+// If no split improves the worst unsupported span, a single piece with the plain detected angle is returned.
+std::vector<std::pair<ExPolygon, double>> split_bridge_for_directions(const ExPolygon                &bridge,
+                                                                      const Polygons                 &anchors_area,
+                                                                      const AdaptiveBridgeSplitParams &params);
+
 }
 
 #endif

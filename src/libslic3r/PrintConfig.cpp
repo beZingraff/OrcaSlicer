@@ -1270,6 +1270,17 @@ void PrintConfigDef::init_fff_params()
     def->mode = comAdvanced;
     def->set_default_value(new ConfigOptionBool(false));
 
+    // ORCA: Adaptive bridge direction
+    def = this->add("adaptive_bridge_direction", coBool);
+    def->label = L("Adaptive bridge direction");
+    def->category = L("Strength");
+    def->tooltip = L("Split complex external bridge regions (rings, L or S shapes) into sub-regions, each bridged in its own "
+                     "optimal direction, keeping the bridge lines short and anchored on both ends.\n"
+                     "Only applies when the bridge direction is detected automatically, i.e. External bridge infill direction "
+                     "is zero or Relative bridge angle is enabled.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
     def = this->add("bridge_density", coPercent);
     def->label = L("External bridge density");
     def->category = L("Strength");

@@ -471,4 +471,256 @@ BridgeDetector::unsupported_edges(double angle) const
     return pp;
 }
 
+// Adaptive bridge direction.
+// Recursively split a bridge region into pieces so that each piece gets its own, locally optimal
+// bridging direction (radial fan over a ring, lines perpendicular to the local spine of a curved strip).
+namespace {
+
+// Anchors in the two representations the splitting needs. Slightly expanded, so that points and
+// polylines exactly on the anchor boundary count as supported despite the integer rounding of Clipper.
+struct BridgeSplitAnchors
+{
+    // Expanded by SCALED_EPSILON, for clipping (floating edge and over-air span extraction).
+    Polygons   clip;
+    // Expanded by a fraction of the line spacing, for classifying line ends as supported/floating.
+    ExPolygons contain;
+};
+
+struct BridgeSplitPiece
+{
+    ExPolygon expolygon;
+    double    angle;
+    // Worst unsupported span of the piece at the piece's angle, dead end penalty included.
+    double    worst_span;
+};
+
+// Measured quality of one bridging direction over a region.
+struct BridgeSpanMeasure
+{
+    // Worst span over air, with the dead end penalty applied. std::numeric_limits<double>::max()
+    // when the direction is unprintable (too much of the bridged length does not land on anchors).
+    double worst_span { 0. };
+    // Midpoint of the worst span, a good spot to cut the region at.
+    Vec2d  worst_mid  { Vec2d::Zero() };
+};
+
+// Worst span of the bridging lines laid over the region at the given angle, measured over air only.
+// A span not landing on an anchor counts once more per floating end: a bridging line dead-ending
+// mid-air is worse than a longer one anchored on both sides. If dead ended lines make up more than
+// dead_end_max_fraction of the total bridged length, the direction is deemed unprintable and a huge
+// value is returned, so that such a piece can never win over properly anchored ones.
+BridgeSpanMeasure region_worst_span(const ExPolygon &region, BridgeSplitAnchors &anchors, double angle, coord_t spacing, double dead_end_max_fraction)
+{
+    BridgeSpanMeasure out;
+    if (region.contour.size() < 3)
+        return out;
+    Polygons region_polys = to_polygons(region);
+    Lines    lines;
+    {
+        // Cover the rotated bounding box of the region with lines running along `angle`,
+        // using the same rotation math as BridgeDetector::detect_angle().
+        BoundingBox bbox = get_extents_rotated(region_polys, - angle);
+        lines.reserve(size_t((bbox.max.y() - bbox.min.y() + spacing) / spacing) + 1);
+        double s = sin(angle);
+        double c = cos(angle);
+        for (coord_t y = bbox.min.y(); y <= bbox.max.y(); y += spacing)
+            lines.push_back(Line(
+                Point((coord_t)round(c * bbox.min.x() - s * y), (coord_t)round(c * y + s * bbox.min.x())),
+                Point((coord_t)round(c * bbox.max.x() - s * y), (coord_t)round(c * y + s * bbox.max.x()))));
+    }
+    double air_length = 0.;
+    double dead_length = 0.;
+    for (const Line &line : diff_ln(intersection_ln(lines, region_polys), anchors.clip)) {
+        double span = line.length();
+        int floating_ends = int(! expolygons_contain(anchors.contain, line.a)) + int(! expolygons_contain(anchors.contain, line.b));
+        air_length += span;
+        if (floating_ends > 0)
+            dead_length += span;
+        if (double effective = span * (1. + double(floating_ends)); effective > out.worst_span) {
+            out.worst_span = effective;
+            out.worst_mid  = 0.5 * (line.a.cast<double>() + line.b.cast<double>());
+        }
+    }
+    if (dead_length > dead_end_max_fraction * air_length)
+        out.worst_span = std::numeric_limits<double>::max();
+    return out;
+}
+
+// Detected bridging direction of a region together with its measured quality.
+struct BridgeDirectionMeasure
+{
+    double            angle { -1. };
+    BridgeSpanMeasure measure;
+};
+
+// Detect the bridging direction of the region and measure its worst unsupported span.
+// Considers the floating edge steered direction (parallel to unanchored boundary, so bridging lines
+// of a split piece tend not to dead-end on the cut) and the PCA minor axis (shortest spans when
+// anchored all around), keeping whichever measures better.
+BridgeDirectionMeasure region_angle_and_span(const ExPolygon &region, BridgeSplitAnchors &anchors, const AdaptiveBridgeSplitParams &params)
+{
+    Polygons region_polys = to_polygons(region);
+    Lines    floating_edges = to_lines(diff_pl(to_polylines(region), anchors.clip));
+    auto [steered_dir, cost] = detect_bridging_direction(floating_edges, region_polys);
+    BridgeDirectionMeasure best;
+    best.angle   = M_PI + std::atan2(steered_dir.y(), steered_dir.x());
+    best.measure = region_worst_span(region, anchors, best.angle, params.spacing, params.dead_end_max_fraction);
+    if (! floating_edges.empty()) {
+        // detect_bridging_direction() returned the floating edge steered direction; also try the PCA minor axis.
+        auto [pc1, pc2] = compute_principal_components(region_polys);
+        if (pc2 != Vec2f::Zero()) {
+            Vec2d  pca_dir   = pc2.normalized().cast<double>();
+            double pca_angle = M_PI + std::atan2(pca_dir.y(), pca_dir.x());
+            BridgeSpanMeasure pca_measure = region_worst_span(region, anchors, pca_angle, params.spacing, params.dead_end_max_fraction);
+            if (pca_measure.worst_span < best.measure.worst_span) {
+                best.angle   = pca_angle;
+                best.measure = pca_measure;
+            }
+        }
+    }
+    return best;
+}
+
+// Area weighted centroid of an expolygon (signed areas make the holes subtract automatically).
+// A straight line through the area centroid always intersects the region, even if the centroid
+// itself lies in a hole (ring) or outside the contour (L shape).
+Vec2d expolygon_centroid(const ExPolygon &expolygon)
+{
+    double area_sum = 0.;
+    Vec2d  moment   = Vec2d::Zero();
+    auto accumulate = [&area_sum, &moment](const Polygon &poly) {
+        if (poly.points.size() >= 3)
+            if (double a = poly.area(); std::abs(a) > 0.) {
+                moment   += poly.centroid().cast<double>() * a;
+                area_sum += a;
+            }
+    };
+    accumulate(expolygon.contour);
+    for (const Polygon &hole : expolygon.holes)
+        accumulate(hole);
+    if (std::abs(area_sum) <= 0.)
+        return get_extents(expolygon).center().cast<double>();
+    return moment / area_sum;
+}
+
+// Split the region with a straight cut through `center` running along `cut_dir`,
+// implemented as intersections with two huge half-plane quads sharing the cut edge.
+std::pair<ExPolygons, ExPolygons> split_by_line(const Polygons &region_polys, const Vec2d &center, const Vec2d &cut_dir, double half_size)
+{
+    const Vec2d normal(- cut_dir.y(), cut_dir.x());
+    const Vec2d a = center - cut_dir * half_size;
+    const Vec2d b = center + cut_dir * half_size;
+    auto half_plane = [&](double side) {
+        const Vec2d off = normal * (half_size * side);
+        Polygon quad{{ Point(coord_t(std::round(a.x())), coord_t(std::round(a.y()))),
+                       Point(coord_t(std::round(b.x())), coord_t(std::round(b.y()))),
+                       Point(coord_t(std::round(b.x() + off.x())), coord_t(std::round(b.y() + off.y()))),
+                       Point(coord_t(std::round(a.x() + off.x())), coord_t(std::round(a.y() + off.y()))) }};
+        quad.make_counter_clockwise();
+        return quad;
+    };
+    return { intersection_ex(region_polys, Polygons{ half_plane(1.) }),
+             intersection_ex(region_polys, Polygons{ half_plane(-1.) }) };
+}
+
+// Recursive binary partition with look ahead acceptance: a split (recursed all the way down) is kept
+// only if the worst span among its leaves sufficiently improves on the unsplit region, so the result
+// is never worse than the single direction the region would get today.
+// Look ahead is required: e.g. the first halving of a ring does not shorten the worst chord yet,
+// only the following splits into sectors do.
+void best_bridge_partition(ExPolygon                       &&region,
+                           BridgeSplitAnchors               &anchors,
+                           const AdaptiveBridgeSplitParams  &params,
+                           int                               depth,
+                           std::vector<BridgeSplitPiece>    &out)
+{
+    BridgeDirectionMeasure detected = region_angle_and_span(region, anchors, params);
+    const double angle      = detected.angle;
+    const double worst_span = detected.measure.worst_span;
+    if (worst_span > params.accept_span && depth < params.max_depth && region.area() >= 4. * params.min_piece_area()) {
+        // Candidate cuts, tried in order until one yields an accepted partition:
+        // 1. through the area centroid, perpendicular to the bridging lines - across the local
+        //    spine; on a ring this runs through the center, so repeated splits produce radial
+        //    sectors (short spans between the inner and outer anchor);
+        // 2. through the midpoint of the worst span, perpendicular to it - cuts right where the
+        //    current direction fails;
+        // 3. + 4. through the centroid across the principal axes, separating lobes (the legs of
+        //    an U) the direction based cuts cannot. Perpendicular to the bridging direction if
+        //    the PCA is degenerate (isotropic or tiny region).
+        const Vec2d perp(- std::sin(angle), std::cos(angle));
+        Vec2d    centroid = expolygon_centroid(region);
+        std::vector<std::pair<Vec2d, Vec2d>> cuts; // {point on the cut, cut direction}
+        cuts.emplace_back(centroid, perp);
+        if (worst_span != std::numeric_limits<double>::max())
+            cuts.emplace_back(detected.measure.worst_mid, perp);
+        auto [pc1, pc2] = compute_principal_components(to_polygons(region));
+        if (pc2 == Vec2f::Zero())
+            cuts.emplace_back(centroid, Vec2d(std::cos(angle), std::sin(angle)));
+        else {
+            cuts.emplace_back(centroid, pc2.cast<double>().normalized());
+            cuts.emplace_back(centroid, pc1.cast<double>().normalized());
+        }
+        Polygons region_polys = to_polygons(region);
+        double   half_size    = get_extents(region).size().cast<double>().norm() + 2. * double(params.spacing);
+        for (const auto &[cut_point, cut_dir] : cuts) {
+            auto [side_a, side_b] = split_by_line(region_polys, cut_point, cut_dir, half_size);
+            if (area(side_a) < params.min_piece_area() || area(side_b) < params.min_piece_area())
+                continue;
+            std::vector<BridgeSplitPiece> children;
+            for (ExPolygons *side : { &side_a, &side_b })
+                for (ExPolygon &piece : *side)
+                    if (piece.area() < params.min_piece_area()) {
+                        // Too small to split further, but keep it: the union of the pieces must
+                        // cover the whole bridge, otherwise the fill would get pinholes.
+                        BridgeDirectionMeasure piece_detected = region_angle_and_span(piece, anchors, params);
+                        children.push_back({ std::move(piece), piece_detected.angle, piece_detected.measure.worst_span });
+                    } else
+                        best_bridge_partition(std::move(piece), anchors, params, depth + 1, children);
+            double worst_child = 0.;
+            for (const BridgeSplitPiece &child : children)
+                worst_child = std::max(worst_child, child.worst_span);
+            if (children.size() >= 2 && worst_child <= params.improvement_ratio * worst_span) {
+                append(out, std::move(children));
+                return;
+            }
+        }
+    }
+    out.push_back({ std::move(region), angle, worst_span });
+}
+
+BridgeSplitAnchors make_split_anchors(const ExPolygon &bridge, const Polygons &anchors_area, coord_t spacing)
+{
+    // The anchors may cover most of the layer; keep only the neighborhood of the bridge.
+    BoundingBox bbox = get_extents(bridge);
+    bbox.offset(2 * spacing);
+    Polygon bbox_polygon{{ Point(bbox.min.x(), bbox.min.y()), Point(bbox.max.x(), bbox.min.y()),
+                           Point(bbox.max.x(), bbox.max.y()), Point(bbox.min.x(), bbox.max.y()) }};
+    Polygons local = intersection(anchors_area, Polygons{ bbox_polygon });
+    return { expand(local, float(SCALED_EPSILON)),
+             union_ex(expand(local, 0.3f * float(spacing))) };
+}
+
+} // namespace
+
+double bridge_unsupported_span(const ExPolygon &region, const Polygons &anchors_area, double angle, coord_t spacing)
+{
+    BridgeSplitAnchors anchors = make_split_anchors(region, anchors_area, spacing);
+    // A dead end fraction of 1 disables the unprintability cutoff: return the raw penalized span.
+    return region_worst_span(region, anchors, angle, spacing, 1.).worst_span;
+}
+
+std::vector<std::pair<ExPolygon, double>> split_bridge_for_directions(const ExPolygon                &bridge,
+                                                                      const Polygons                 &anchors_area,
+                                                                      const AdaptiveBridgeSplitParams &params)
+{
+    BridgeSplitAnchors            anchors = make_split_anchors(bridge, anchors_area, params.spacing);
+    std::vector<BridgeSplitPiece> pieces;
+    best_bridge_partition(ExPolygon{ bridge }, anchors, params, 0, pieces);
+    std::vector<std::pair<ExPolygon, double>> out;
+    out.reserve(pieces.size());
+    for (BridgeSplitPiece &piece : pieces)
+        out.emplace_back(std::move(piece.expolygon), piece.angle);
+    return out;
+}
+
 }
